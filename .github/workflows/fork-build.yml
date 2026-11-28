@@ -1,0 +1,94 @@
+# Fork-only workflow: builds VoiceInk and publishes a DMG to Releases.
+# Triggered when main is updated (e.g. via "Sync fork") or manually.
+name: Fork Build & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 50
+
+      - name: Check whether this commit was already released
+        id: check
+        run: |
+          SHORT=$(git rev-parse --short=7 HEAD)
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          EXISTING=$(gh release list --limit 100 --json tagName --jq ".[].tagName | select(endswith(\"-$SHORT\"))" | head -1)
+          echo "existing=$EXISTING" >> "$GITHUB_OUTPUT"
+          if [ -n "$EXISTING" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "Release $EXISTING already exists for $SHORT, skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Show toolchain
+        if: steps.check.outputs.skip != 'true'
+        run: xcodebuild -version && swift --version
+
+      - name: Cache whisper.xcframework
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/VoiceInk-Dependencies
+          key: whisper-${{ runner.os }}-${{ hashFiles('Makefile') }}
+
+      - name: Build (ad-hoc signed)
+        if: steps.check.outputs.skip != 'true'
+        run: make local LOCAL_CODESIGN_IDENTITY=-
+
+      - name: Package DMG
+        if: steps.check.outputs.skip != 'true'
+        id: pkg
+        run: |
+          APP="$HOME/Downloads/VoiceInk.app"
+          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist")
+          TAG="v${VER}-${{ steps.check.outputs.short }}"
+          DMG="VoiceInk-${VER}.dmg"
+          STAGE=$(mktemp -d)
+          ditto "$APP" "$STAGE/VoiceInk.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "VoiceInk ${VER}" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Release
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+          {
+            echo "Unofficial ad-hoc signed build of VoiceInk ${{ steps.pkg.outputs.ver }} (build ${{ steps.pkg.outputs.build }})."
+            echo
+            echo "Source commit: ${{ github.sha }}"
+            echo
+            echo "Recent upstream changes:"
+            git log -10 --no-merges --format='- %h %s'
+            echo
+            echo "Note: no iCloud dictionary sync and no auto-update. On first launch, right-click → Open."
+          } > notes.md
+          gh release create "$TAG" "${{ steps.pkg.outputs.dmg }}" \
+            --target "${{ github.sha }}" \
+            --title "VoiceInk ${{ steps.pkg.outputs.ver }} (${{ steps.check.outputs.short }})" \
+            --notes-file notes.md \
+            --latest
